@@ -17,7 +17,7 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap"
     />
-    <link rel="stylesheet" href="./assets/styles.css?v=pages-1" />
+    <link rel="stylesheet" href="./assets/styles.css?v=pages-2" />
   </head>
   <body>
     <div class="paper" aria-hidden="true"></div>
@@ -51,6 +51,14 @@
                 />
                 <button type="submit" class="btn btn-primary" id="start-btn">시작하기</button>
               </div>
+              <div class="model-settings">
+                <label for="model-select">AI 모델</label>
+                <select id="model-select" name="model" aria-describedby="model-help">
+                  <option value="fast">빠른 1.5B (기본) · 약 880 MB</option>
+                  <option value="quality">고품질 3B · 약 1.75 GB</option>
+                </select>
+                <p class="model-help" id="model-help">선택한 모델만 내려받습니다. 브라우저에 저장된 모델은 다음 면담에서 다시 사용합니다.</p>
+              </div>
             </form>
             <section class="history" id="history-panel" hidden>
               <div class="history-head">
@@ -66,11 +74,12 @@
           <div class="prep-head">
             <p class="status-kicker" id="prep-kicker">준비 중...</p>
             <h2 class="status-title" id="prep-title">면담을 준비하고 있습니다</h2>
-            <p class="load-status" id="load-status"></p>
+            <p class="load-status" id="load-status" role="status"></p>
+            <progress class="model-progress" id="model-progress" max="100" aria-label="모델 파일 준비 진행률" hidden></progress>
+            <p class="model-help" id="load-detail" hidden></p>
             <ol class="steps" id="prep-steps" aria-live="polite" hidden>
-              <li data-step="prompt">역할 프롬프트 작성</li>
-              <li data-step="test">응답 확인</li>
-              <li data-step="ui">채팅 준비</li>
+              <li data-step="test">첫 인사 준비</li>
+              <li data-step="ui">채팅 시작</li>
             </ol>
           </div>
           <div class="terminal" id="prep-terminal" aria-live="polite" hidden></div>
@@ -110,6 +119,6 @@
         </section>
       </main>
     </div>
-    <script type="module" src="./assets/app.js?v=pages-1"></script>
+    <script type="module" src="./assets/app.js?v=pages-2"></script>
   </body>
 </html>

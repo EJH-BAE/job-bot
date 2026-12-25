@@ -7,33 +7,107 @@ const GREETINGS = [
   "면담을 진행해 볼까요?",
 ];
 
-const MODEL = "Qwen2.5-3B-Instruct-q4f16_1-MLC";
+const MODELS = Object.freeze({
+  fast: { id: "Qwen2.5-1.5B-Instruct-q4f16_1-MLC", label: "빠른 1.5B", downloadSize: "880 MB" },
+  quality: { id: "Qwen2.5-3B-Instruct-q4f16_1-MLC", label: "고품질 3B", downloadSize: "1.75 GB" },
+});
+const DEFAULT_MODEL = "fast";
+const MODEL_KEY = "job-bot-model-v1";
 const HISTORY_KEY = "job-bot-history-v1";
+const WEBLLM_URL = "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/lib/index.js";
 
-let enginePromise = null;
-let createEngine = null;
-let progressHandler = () => {};
+let runtime = null;
+let runtimeAttempts = 0;
+let engineSlot = null;
 
-async function loadCreateEngine() {
-  if (!createEngine) {
-    const mod = await import("https://esm.run/@mlc-ai/web-llm");
-    createEngine = mod.CreateMLCEngine;
-  }
-  return createEngine;
+function validModel(value) {
+  return Object.hasOwn(MODELS, value) ? value : DEFAULT_MODEL;
 }
 
-function getEngine() {
+function readModelPreference() {
+  try {
+    return validModel(localStorage.getItem(MODEL_KEY));
+  } catch {
+    return DEFAULT_MODEL;
+  }
+}
+
+async function loadRuntime() {
+  if (runtime) return runtime;
+  // Use a new module URL after a failed import, since browsers may remember the failed attempt.
+  const attempt = runtimeAttempts++;
+  const url = attempt ? WEBLLM_URL + "?retry=" + attempt : WEBLLM_URL;
+  try {
+    runtime = await import(url);
+    return runtime;
+  } catch {
+    throw new Error("모델 실행 프로그램을 내려받지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.");
+  }
+}
+
+function gpuLoadError(error) {
+  const details = String(error?.message || error);
+  if (/shader.f16|\bf16\b/i.test(details)) {
+    return new Error("이 GPU는 모델에 필요한 셰이더 기능을 지원하지 않습니다. 다른 기기에서 열어 주세요.");
+  }
+  if (/device.{0,6}lost|out of memory|allocat.*(?:memory|buffer)|maxBufferSize/i.test(details)) {
+    return new Error("GPU에서 모델을 열지 못했습니다. 다른 탭을 닫거나 빠른 1.5B 모델로 다시 시도해 주세요.");
+  }
+  if (/compatible GPU|GPU adapter|WebGPU.*(?:not available|not supported)|GPUDevice/i.test(details)) {
+    return new Error("사용 가능한 GPU를 찾지 못했습니다. Chrome 또는 Edge의 그래픽 가속이 켜져 있는지 확인해 주세요.");
+  }
+  if (error?.name === "QuotaExceededError" || /quota|storage.*full/i.test(details)) {
+    return new Error("브라우저 저장 공간이 부족합니다. 저장 공간을 확보한 뒤 다시 시도해 주세요.");
+  }
+  return new Error("모델을 불러오지 못했습니다. 네트워크 연결을 확인한 뒤 다시 시도해 주세요.");
+}
+
+function getEngine(key = state.model, onProgress = () => {}) {
+  if (engineSlot?.key === key) {
+    if (engineSlot.ready) onProgress({ phase: "ready" });
+    return engineSlot.promise;
+  }
   if (!navigator.gpu) {
-    return Promise.reject(new Error("이 브라우저는 웹 GPU를 지원하지 않습니다. Chrome 또는 Edge로 열어 주세요."));
+    return Promise.reject(new Error("이 브라우저에서 WebGPU를 사용할 수 없습니다. WebGPU를 지원하는 Chrome 또는 Edge에서 열어 주세요."));
   }
-  if (!enginePromise) {
-    enginePromise = loadCreateEngine().then((CreateMLCEngine) =>
-      CreateMLCEngine(MODEL, {
-        initProgressCallback: (report) => progressHandler(report),
-      }),
-    );
-  }
-  return enginePromise;
+
+  const previous = engineSlot;
+  const next = { key, ready: false, promise: null };
+  engineSlot = next;
+  next.promise = (async () => {
+    if (previous) {
+      const engine = await previous.promise.catch(() => null);
+      await engine?.unload();
+    }
+
+    onProgress({ phase: "checking" });
+    const { MLCEngine, prebuiltAppConfig, hasModelInCache } = await loadRuntime();
+    const modelId = MODELS[key].id;
+    // Use WebLLM's default Cache API so existing 3B weight caches stay reusable.
+    const cached = await hasModelInCache(modelId, prebuiltAppConfig).catch(() => false);
+    onProgress({ phase: "loading", cached });
+
+    const engine = new MLCEngine({
+      appConfig: prebuiltAppConfig,
+      initProgressCallback(report) {
+        onProgress({ phase: "loading", cached, progress: report.progress });
+      },
+    });
+    try {
+      await engine.reload(modelId);
+    } catch (error) {
+      await engine.unload().catch(() => {});
+      console.warn("Could not load the selected WebLLM model", error);
+      throw gpuLoadError(error);
+    }
+    next.ready = true;
+    onProgress({ phase: "ready" });
+    return engine;
+  })().catch((error) => {
+    if (engineSlot === next) engineSlot = null;
+    throw error;
+  });
+  return next.promise;
 }
 
 async function moderateSpeech(text = "") {
@@ -80,11 +154,14 @@ const ui = {
   jobForm: document.getElementById("job-form"),
   jobInput: document.getElementById("job-input"),
   startBtn: document.getElementById("start-btn"),
+  modelSelect: document.getElementById("model-select"),
   historyPanel: document.getElementById("history-panel"),
   historyList: document.getElementById("history-list"),
   prepKicker: document.getElementById("prep-kicker"),
   prepTitle: document.getElementById("prep-title"),
   loadStatus: document.getElementById("load-status"),
+  modelProgress: document.getElementById("model-progress"),
+  loadDetail: document.getElementById("load-detail"),
   prepSteps: document.getElementById("prep-steps"),
   prepTerminal: document.getElementById("prep-terminal"),
   summaryTerminal: document.getElementById("summary-terminal"),
@@ -103,6 +180,7 @@ const ui = {
 const state = {
   job: "",
   name: "",
+  model: DEFAULT_MODEL,
   systemPrompt: "",
   messages: [],
   busy: false,
@@ -128,7 +206,7 @@ function showScreen(name) {
 }
 
 function setPrepStep(current) {
-  const order = ["prompt", "test", "ui"];
+  const order = ["test", "ui"];
   const index = order.indexOf(current);
   ui.prepSteps.querySelectorAll("li").forEach((item) => {
     const step = item.dataset.step;
@@ -196,10 +274,6 @@ function humanSystem(job, name = state.name) {
 
 function personaMessages(job, name = state.name) {
   return [{ role: "system", content: humanSystem(job, name) }];
-}
-
-function parseSetup(_raw, job, name = state.name) {
-  return humanSystem(job, name);
 }
 
 function openingLine(job, name) {
@@ -306,6 +380,7 @@ function formError(message) {
   ui.jobForm.querySelector(".error")?.remove();
   const note = document.createElement("p");
   note.className = "error";
+  note.setAttribute("role", "alert");
   note.textContent = message;
   ui.jobForm.appendChild(note);
 }
@@ -424,152 +499,71 @@ async function complete({ messages, stream = false, onChunk, maxTokens = 820, te
   return text;
 }
 
-function payloadPreview(job, name, kind) {
-  if (kind === "prompt") {
-    return `{
-  "model": "${MODEL}",
-  "stream": true,
-  "temperature": 0.55,
-  "messages": [
-    {"role": "system", "content": "Write a brief interview persona."},
-    {"role": "user", "content": "name=${name} job=${job}"}
-  ]
-}`;
-  }
-  if (kind === "test") {
-    return `{
-  "model": "${MODEL}",
-  "stream": true,
-  "temperature": 0.8,
-  "messages": [
-    {"role": "system", "content": "persona:${name},${job}"},
-    {"role": "user", "content": "open the interview in Korean"}
-  ]
-}`;
-  }
-  return `{
-  "name": "${name}",
-  "job": "${job}",
-  "route": "/chat",
-  "status": "mounting"
-}`;
-}
-
 async function setupRole(job, name) {
+  const model = MODELS[state.model];
   const term = ui.prepTerminal;
   clearTerminal(term);
   ui.prepSteps.hidden = true;
   term.hidden = true;
   ui.loadStatus.hidden = false;
   ui.loadStatus.classList.remove("is-done");
-  ui.loadStatus.textContent = "모델을 불러오는 중 0%";
-  progressHandler = (report) => {
-    const percent = Math.round((report.progress || 0) * 100);
-    const done = percent >= 100;
-    ui.loadStatus.textContent = done ? "로딩 완료!" : `모델을 불러오는 중 ${percent}%`;
-    ui.loadStatus.classList.toggle("is-done", done);
-  };
+  ui.loadStatus.textContent = model.label + " 준비 중";
+  ui.modelProgress.hidden = true;
+  ui.modelProgress.removeAttribute("value");
+  ui.loadDetail.hidden = true;
+  let shownPercent = -1;
 
-  await getEngine();
-  ui.loadStatus.textContent = "로딩 완료!";
-  ui.loadStatus.classList.add("is-done");
-  await wait(700);
-
-  ui.loadStatus.hidden = true;
-  ui.prepSteps.hidden = false;
-  term.hidden = false;
-  setPrepStep("prompt");
-
-  await printLogs(term, [
-    [`[${stamp()}] engine ready  model=${MODEL}`, "term-ok"],
-    [`[${stamp()}] assigned persona: ${name} (${job})`, "term-ok"],
-    80,
-    [`[${stamp()}] POST /v1/chat/completions HTTP/1.1`, "term-req"],
-    ["> Host: webllm.local", "term-meta"],
-    ["> Content-Type: application/json", "term-meta"],
-    ["> Accept: text/event-stream", "term-meta"],
-    ["> Authorization: Bearer local", "term-meta"],
-    ["> X-Request-Id: sys-" + Math.random().toString(16).slice(2, 8), "term-meta"],
-    60,
-    [payloadPreview(job, name, "prompt"), "term-json"],
-    90,
-    ["-- creating system prompt --", "term-cmd"],
-  ]);
-
-  const promptOut = termBlock(term, "term-sse");
-  const raw = await complete({
-    maxTokens: 280,
-    temperature: 0.55,
-    stream: true,
-    onChunk: (text) => termSet(promptOut, `data: ${text}`, term),
-    messages: [
-      {
-        role: "system",
-        content: "면담용 역할 설명을 짧게 씁니다. 설명 없이 본문만 출력하세요.",
-      },
-      {
-        role: "user",
-        content: `이름: ${name}
-직업: ${job}
-
-평범한 ${job} ${name}이 면담에 응하는 역할 설명을 한국어 5줄 이내로 쓰세요.
-다른 이름을 만들지 마세요. 특이한 세부 전공, 사건, 회사명을 만들지 마세요.`,
-      },
-    ],
+  await getEngine(state.model, ({ phase, cached, progress }) => {
+    if (phase !== "loading") return;
+    const percent = Number.isFinite(progress) && progress >= 0 && progress < 1
+      ? Math.floor(progress * 100)
+      : null;
+    const label = cached ? "저장된 " + model.label + " 모델을 불러오는 중" : model.label + " 모델 파일 준비 중";
+    if (ui.loadStatus.textContent !== label) ui.loadStatus.textContent = label;
+    ui.modelProgress.hidden = false;
+    ui.loadDetail.hidden = false;
+    if (percent !== null && !cached && shownPercent !== percent) {
+      shownPercent = percent;
+      ui.modelProgress.value = percent;
+      ui.loadDetail.textContent = "모델 파일 준비 " + percent + "%";
+    } else if (cached || percent === null) {
+      ui.modelProgress.removeAttribute("value");
+      const detail = cached ? "이 브라우저에 저장된 모델 파일을 사용합니다."
+        : progress >= 1 ? "다운로드한 모델을 GPU에서 여는 중입니다."
+        : "처음에는 약 " + model.downloadSize + "를 내려받습니다.";
+      if (ui.loadDetail.textContent !== detail) ui.loadDetail.textContent = detail;
+    }
   });
 
-  const systemPrompt = parseSetup(raw, job, name);
-  termSet(promptOut, systemPrompt, term);
-  await printLogs(term, [
-    [`< HTTP/1.1 200 OK`, "term-ok"],
-    [`< x-tokens: ${raw.length}`, "term-meta"],
-    160,
-  ]);
-
+  ui.modelProgress.hidden = true;
+  ui.loadDetail.hidden = true;
+  ui.loadStatus.textContent = model.label + " 모델 준비 완료";
+  ui.loadStatus.classList.add("is-done");
+  ui.prepSteps.hidden = false;
+  term.hidden = false;
   setPrepStep("test");
-  await printLogs(term, [
-    [`[${stamp()}] POST /v1/chat/completions HTTP/1.1`, "term-req"],
-    ["> Host: webllm.local", "term-meta"],
-    ["> Content-Type: application/json", "term-meta"],
-    ["> Authorization: Bearer local", "term-meta"],
-    50,
-    [payloadPreview(job, name, "test"), "term-json"],
-    70,
-    ["-- testing response --", "term-cmd"],
-  ]);
 
+  termLine(term, "모델: " + model.label, "term-ok");
+  termLine(term, "면담 상대: " + name + " · " + job, "term-ok");
+  termLine(term, "첫 인사를 만들고 있습니다.", "term-cmd");
   const testOut = termBlock(term, "term-sse");
   const testReply = await complete({
-    maxTokens: 360,
-    temperature: 0.9,
+    maxTokens: 128,
+    temperature: 0.8,
     stream: true,
-    onChunk: (text) => termSet(testOut, `data: ${text}`, term),
+    onChunk: (text) => termSet(testOut, text, term),
     messages: [
       ...personaMessages(job, name),
       {
         role: "user",
-        content: `면담이 막 시작됐습니다. "안녕하세요, ${name}입니다."로 시작하고 ${job}라고 짧게 밝히세요. 다른 이름이나 자리표시는 넣지 마세요. 사람처럼 3~5문장으로 인사하세요.`,
+        content: `면담이 막 시작됐습니다. "안녕하세요, ${name}입니다."로 시작하고 ${job}라고 밝히세요. 다른 이름이나 자리표시는 넣지 마세요. 2~3문장으로 짧게 인사하세요.`,
       },
     ],
   });
-  await printLogs(term, [
-    [`< HTTP/1.1 200 OK`, "term-ok"],
-    [`< x-latency: ${stamp()}`, "term-meta"],
-    140,
-  ]);
 
   setPrepStep("ui");
-  await printLogs(term, [
-    [`[${stamp()}] POST /chat/open`, "term-req"],
-    [payloadPreview(job, name, "ui"), "term-json"],
-    ["-- preparing chat ui --", "term-cmd"],
-    [`mounted /chat  200`, "term-ok"],
-    [`ready for interview: ${name} / ${job}`, "term-ok"],
-  ]);
-  await wait(1100);
-
   return {
-    systemPrompt,
+    systemPrompt: humanSystem(job, name),
     greeting: await pickGreeting(job, name, testReply),
   };
 }
@@ -584,6 +578,8 @@ function resetWelcome() {
   state.viewingRecord = false;
   const preset = new URLSearchParams(location.search).get("job")?.trim().slice(0, 60) || "";
   ui.jobInput.value = preset;
+  ui.startBtn.textContent = "시작하기";
+  ui.jobForm.querySelector(".error")?.remove();
   ui.restartBtn.textContent = "다시 시작";
   ui.summaryKicker.textContent = "면담 요약";
   ui.transcript.replaceChildren();
@@ -592,6 +588,8 @@ function resetWelcome() {
   ui.loadStatus.textContent = "";
   ui.loadStatus.classList.remove("is-done");
   ui.loadStatus.hidden = false;
+  ui.modelProgress.hidden = true;
+  ui.loadDetail.hidden = true;
   ui.prepTerminal.hidden = true;
   ui.prepSteps.hidden = true;
   ui.prepSteps.querySelectorAll("li").forEach((item) => {
@@ -604,6 +602,17 @@ function resetWelcome() {
   ui.jobInput.focus();
 }
 
+ui.modelSelect.value = readModelPreference();
+ui.modelSelect.addEventListener("change", () => {
+  try {
+    localStorage.setItem(MODEL_KEY, validModel(ui.modelSelect.value));
+  } catch {
+    // The current choice still works without persistent storage.
+  }
+  ui.startBtn.textContent = "시작하기";
+  ui.jobForm.querySelector(".error")?.remove();
+});
+
 ui.jobForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const job = ui.jobInput.value.trim();
@@ -615,10 +624,10 @@ ui.jobForm.addEventListener("submit", async (event) => {
   try {
     state.job = job;
     state.name = pickName();
+    state.model = validModel(ui.modelSelect.value);
     ui.prepKicker.textContent = "준비 중...";
     ui.prepTitle.textContent = `${state.name} ${job} 면담을 준비하고 있습니다`;
     showScreen("preparing");
-    setPrepStep("prompt");
     const setup = await setupRole(job, state.name);
     state.systemPrompt = setup.systemPrompt;
     state.messages = [{ role: "assistant", content: setup.greeting }];
@@ -630,7 +639,9 @@ ui.jobForm.addEventListener("submit", async (event) => {
     showScreen("welcome");
     if (error?.name === "BlockedSpeech") ui.jobInput.value = "";
     formError(error.message || "잠시 후 다시 시도해 주세요.");
+    ui.startBtn.textContent = "다시 시도";
     renderHistory();
+    ui.startBtn.focus();
   } finally {
     state.busy = false;
     if (ui.startBtn) ui.startBtn.disabled = false;
